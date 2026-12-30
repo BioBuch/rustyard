@@ -11,4 +11,4 @@ alternatives_to = [
 
 [install.windows]
 type = "exe"
-asset_pattern = "Mite-*-setup.exe"
+asset_pattern = "Mite-setup-*.exe"
