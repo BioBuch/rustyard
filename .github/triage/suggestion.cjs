@@ -1,3 +1,5 @@
+const { extname } = require("node:path");
+
 const MARK = "<!-- rustyard-suggestion: ";
 const WAITS = `${MARK}waits -->`;
 const READY = `${MARK}ready -->`;
@@ -5,12 +7,28 @@ const TITLE = /^\s*app suggestion\b/i;
 const TEAM = ["OWNER", "MEMBER", "COLLABORATOR"];
 const BOT = "github-actions[bot]";
 const BLOCKED = "blocked";
-const MIN_RUST = 30;
-const MIN_AGE_DAYS = 14;
-const DAY = 24 * 60 * 60 * 1000;
+const RUST = "Rust";
+const MIN_PERCENT = 30;
+const EMPTY_REPOSITORY = 409;
 const ADDRESS = /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+)/gi;
 const PHONE = /\.(?:apk|aab|ipa)$/i;
 const BESIDE = /\.(?:idsig|sig|asc|minisig|sha\d+|md5|txt|json|ya?ml)$/i;
+
+const leads = ({ rank }) => [1, 2].includes(rank);
+const qualifies = (share) => share.percent >= MIN_PERCENT && leads(share);
+
+/** The first of these languages the text says something is written in. */
+function saysItIsWrittenIn(text, names) {
+  return names.find((name) => new RegExp(`\\b(?:written|built|made|coded|developed|implemented)(?: \\w+)? (?:in|with) (?:[\\w'’]+ )?\\W*${name}\\b`, "i").test(text));
+}
+
+const sharesOf = (repo) => [{ name: RUST, percent: repo.rustPercent, rank: repo.rustRank }, ...(repo.otherLanguages ?? [])];
+
+/** The `language` line of the app's manifest, or null for a Rust app, which has none. */
+function manifestLanguage(repo) {
+  const name = repo && !repo.toConfirm && sharesOf(repo).find(qualifies)?.name;
+  return name && name !== RUST ? name : null;
+}
 
 /** What stops a listing of this repository now, in the words the person who suggested it reads. */
 function reasons(repo) {
@@ -25,16 +43,19 @@ function reasons(repo) {
   if (repo.fork) found.push("**Fork**: this is a fork. Suggest the original project, or say here why the fork should be listed.");
   if (!repo.license) found.push("**License**: GitHub finds no license in the repository. It needs a `LICENSE` file with an open source license.");
   if (repo.license === "NOASSERTION") found.push("**License**: GitHub does not recognise the license. The unchanged text of an open source license in `LICENSE` solves that.");
-  if (repo.rustPercent < MIN_RUST || ![1, 2].includes(repo.rustRank)) {
+  const shares = sharesOf(repo);
+  if (repo.toConfirm) {
+    const { name, percent } = repo.toConfirm;
+    const seen = percent ? `${percent}% of the code is ${name}` : `the project says it is written in ${name}, which GitHub counts as Rust`;
+    found.push(`**${name}**: ${seen}. Rustyard lists ${name} apps, and a maintainer confirms each one first.`);
+  } else if (!shares.some(qualifies)) {
+    const { name, percent } = shares.reduce((most, share) => (share.percent > most.percent ? share : most));
     found.push(
-      `**Rust**: ${repo.rustPercent}% of the code is Rust. A listing needs ${MIN_RUST}%, with Rust as the largest or second largest language. Zig, Blood and Rattle apps can be listed too: comment here if this is one.`,
+      `**${name}**: ${percent}% of the code is ${name}. A listing needs ${MIN_PERCENT}%, with ${name} as the largest or second largest language. Zig and Blood count the same way. Rattle apps can be listed too: comment here if this is one.`,
     );
   }
   if (!release) found.push("**Release**: there is no stable release on GitHub yet.");
   else if (files.length === 0) found.push("**Release**: the newest release has no files to download.");
-  if (repo.ageDays < MIN_AGE_DAYS) {
-    found.push(`**New project**: the repository is ${repo.ageDays} days old. A suggestion goes on by itself when it is ${MIN_AGE_DAYS} days old.`);
-  }
   return found;
 }
 
@@ -67,23 +88,61 @@ const missing = (error) => {
   return null;
 };
 
-async function lookUp(github, where, now) {
+function measure({ name, github = [], extensions = [] }, sizes, files = []) {
+  const sum = (numbers) => numbers.reduce((a, b) => a + b, 0);
+  const isOwn = (language) => language === name || github.includes(language);
+  const others = Object.keys(sizes).filter((l) => !isOwn(l)).map((l) => sizes[l]);
+  const uncounted = name in sizes ? [] : files.filter((f) => extensions.includes(extname(f.path).slice(1))).map((f) => f.size);
+  const own = sum(Object.keys(sizes).filter(isOwn).map((l) => sizes[l])) + sum(uncounted);
+  return {
+    name,
+    percent: Math.floor((100 * own) / (own + sum(others) || 1)),
+    rank: own === 0 ? 0 : others.filter((size) => size > own).length + 1,
+  };
+}
+
+async function sourceFiles(github, at, branch) {
+  const tree = await github.rest.git.getTree({ ...at, tree_sha: branch, recursive: "1" }).then((r) => r.data.tree, (error) => {
+    if (error.status !== EMPTY_REPOSITORY) throw error;
+    return [];
+  });
+  return tree.filter((entry) => entry.type === "blob");
+}
+
+async function ownWords(github, at, description) {
+  const readme = await github.rest.repos.getReadme({ ...at, mediaType: { format: "raw" } }).then((r) => r.data, missing);
+  return `${description ?? ""}\n${readme ?? ""}`;
+}
+
+async function lookUp(github, where, languages) {
   const data = await github.rest.repos.get(where).then((r) => r.data, missing);
   if (!data) return null;
   const at = { owner: data.owner.login, repo: data.name };
   const release = await github.rest.repos.getLatestRelease(at).then((r) => r.data, missing);
   const { data: sizes } = await github.rest.repos.listLanguages(at);
-  const ranked = Object.keys(sizes).sort((a, b) => sizes[b] - sizes[a]);
-  const total = Object.values(sizes).reduce((a, b) => a + b, 0);
+  const rust = measure({ name: RUST }, sizes);
+  const others = qualifies(rust) ? [] : languages;
+  const unconfirmed = languages.filter((l) => l.needsConfirmation);
+  const files = others.some((l) => l.extensions.length > 0 && !(l.name in sizes)) ? await sourceFiles(github, at, data.default_branch) : [];
+  const measured = others.filter((l) => !l.needsConfirmation).map((l) => measure(l, sizes, files));
+  let toConfirm = null;
+  if (qualifies(rust)) {
+    const countedAsRust = unconfirmed.filter((l) => l.github.includes(RUST)).map((l) => l.name);
+    const name = countedAsRust.length > 0 && saysItIsWrittenIn(await ownWords(github, at, data.description), countedAsRust);
+    if (name) toConfirm = { name };
+  } else if (!measured.some(qualifies)) {
+    toConfirm = unconfirmed.map(({ name, extensions }) => measure({ name, extensions }, sizes, files)).find(leads) ?? null;
+  }
   return {
     fullName: data.full_name,
     archived: data.archived,
     fork: data.fork,
     license: data.license?.spdx_id ?? null,
-    rustPercent: Math.round((100 * (sizes.Rust ?? 0)) / (total || 1)),
-    rustRank: ranked.indexOf("Rust") + 1,
+    rustPercent: rust.percent,
+    rustRank: rust.rank,
+    otherLanguages: measured,
+    toConfirm,
     release: release && { files: release.assets.map((a) => a.name) },
-    ageDays: Math.floor((now - Date.parse(data.created_at)) / DAY),
   };
 }
 
@@ -93,14 +152,14 @@ function history(comments) {
   return { own, byPeople: !own && comments.some((c) => c.user?.type !== "Bot" && TEAM.includes(c.author_association)) };
 }
 
-async function check({ github, repo, issue, listed, core, dryRun, now }) {
+async function check({ github, repo, issue, listed, languages, core, dryRun }) {
   const issue_number = issue.number;
   const comments = await github.paginate(github.rest.issues.listComments, { ...repo, issue_number, per_page: 100 });
   const { own, byPeople } = history(comments);
   if (byPeople) return core.info(`#${issue_number}: a maintainer answers this one.`);
   const where = address(issue);
   if (!where) return core.info(`#${issue_number}: it names no repository, so it is read on a maintainer's computer.`);
-  const app = await lookUp(github, where, now);
+  const app = await lookUp(github, where, languages);
   if (app && listed.has(app.fullName.toLowerCase())) return core.info(`#${issue_number}: ${app.fullName} is listed, so it asks for something else.`);
   const found = reasons(app);
   const body = comment(app, found);
@@ -119,7 +178,7 @@ const isSuggestion = (issue) =>
   !issue.pull_request && issue.state === "open" && TITLE.test(issue.title) && issue.user?.type !== "Bot" &&
   !TEAM.includes(issue.author_association) && !issue.labels.some((l) => l.name === "hold");
 
-async function run({ github, context, core, listed, dryRun = false, now = Date.now() }) {
+async function run({ github, context, core, listed, languages, dryRun = false }) {
   const { owner, repo: name } = context.repo;
   const repo = { owner, repo: name };
   const one = context.payload.issue;
@@ -127,7 +186,7 @@ async function run({ github, context, core, listed, dryRun = false, now = Date.n
   let failed = 0;
   for (const issue of issues.filter(isSuggestion)) {
     try {
-      await check({ github, repo, issue, listed, core, dryRun, now });
+      await check({ github, repo, issue, listed, languages, core, dryRun });
     } catch (error) {
       failed += 1;
       core.warning(`#${issue.number}: ${error.message}`);
@@ -144,8 +203,51 @@ function listedIn(folder) {
   return new Set(found.filter(Boolean));
 }
 
-module.exports = { reasons, comment, address, listedIn, run, WAITS, READY };
-
-if (require.main === module) {
-  process.stdout.write(JSON.stringify(reasons(JSON.parse(require("node:fs").readFileSync(0, "utf8")))));
+function listedLanguages(file) {
+  const { readFileSync } = require("node:fs");
+  return readFileSync(file, "utf8").split(/^\[\[language\]\]$/m).slice(1).map((section) => {
+    const list = (key) => JSON.parse(section.match(new RegExp(`^${key}\\s*=\\s*(\\[[^\\]]*\\])`, "m"))?.[1] ?? "[]");
+    return {
+      name: section.match(/^name\s*=\s*"([^"]+)"/m)[1],
+      github: list("github"),
+      extensions: list("extensions"),
+      needsConfirmation: /^confirmed\s*=/m.test(section),
+    };
+  });
 }
+
+module.exports = { reasons, comment, address, listedIn, listedLanguages, manifestLanguage, measure, saysItIsWrittenIn, run, WAITS, READY };
+
+/** The calls `lookUp` makes, through the `gh` command. */
+function ghCommand() {
+  const { promisify } = require("node:util");
+  const execFile = promisify(require("node:child_process").execFile);
+  const read = async (path, ...options) => {
+    try {
+      return (await execFile("gh", ["api", path, ...options], { maxBuffer: 1 << 28 })).stdout;
+    } catch (error) {
+      throw Object.assign(error, { status: Number(error.stderr?.match(/HTTP (\d+)/)?.[1]) });
+    }
+  };
+  const at = ({ owner, repo }, path = "") => `repos/${owner}/${repo}${path}`;
+  const json = async (path) => ({ data: JSON.parse(await read(path)) });
+  return {
+    rest: {
+      repos: {
+        get: (repo) => json(at(repo)),
+        getLatestRelease: (repo) => json(at(repo, "/releases/latest")),
+        listLanguages: (repo) => json(at(repo, "/languages")),
+        getReadme: async (repo) => ({ data: await read(at(repo, "/readme"), "-H", "Accept: application/vnd.github.raw+json") }),
+      },
+      git: { getTree: (repo) => json(at(repo, `/git/trees/${encodeURIComponent(repo.tree_sha)}?recursive=1`)) },
+    },
+  };
+}
+
+async function main([address]) {
+  const [owner, repo] = address.split("/");
+  const app = await lookUp(ghCommand(), { owner, repo }, listedLanguages(`${__dirname}/../../registry/languages.toml`));
+  process.stdout.write(JSON.stringify({ reasons: reasons(app), language: manifestLanguage(app) }));
+}
+
+if (require.main === module) main(process.argv.slice(2));
