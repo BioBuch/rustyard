@@ -1,0 +1,16 @@
+name = "Rewind"
+repository = "https://github.com/BioBuch/Rewind"
+description = "Instant replay and game clipper for Windows 11. Keeps the last moments of your game in memory and saves them with one key, with a clip library, an editor and separate sound tracks. Clips stay on your PC, with no account."
+category = "productivity"
+alternatives_to = [
+  { name = "medal", relation = "partial", notes = "Covers clipping with a hotkey or voice command, automatic clips in a few games, full recordings, a clip library, an editor and importing your Medal clips, all without an account. Missing: cloud storage, share links, the social feed, the mobile app and automatic clips for as many games. Keep Medal for those. Compared from Rewind's own documentation, not by running both.", compared_on = "windows", checked = "2026-12-31" },
+  { name = "nvidia-app", relation = "partial", notes = "Covers ShadowPlay's Instant Replay and manual recording on NVIDIA, AMD or Intel graphics cards. Missing: HDR and 8K recording, game filters, driver updates and game optimisation. Keep the NVIDIA App for those. Compared from Rewind's own documentation, not by running both.", compared_on = "windows", checked = "2026-12-31" },
+]
+icon = "https://raw.githubusercontent.com/BioBuch/Rewind/HEAD/assets/icon_blue.png"
+gui = true
+keywords = ["shadowplay", "clips", "clipping", "instant replay", "replay buffer", "screen recorder", "highlights", "gaming"]
+
+[install.windows]
+type = "exe"
+asset_pattern = "Rewind-Setup-x64.exe"
+arches = ["x86_64"]
